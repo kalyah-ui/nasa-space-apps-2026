@@ -1,187 +1,124 @@
-import { spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
+import { createWriteStream } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
+import { once } from "node:events";
+import { createInterface } from "node:readline";
 import path from "node:path";
 import process from "node:process";
 
-const sourcePath = path.resolve(
-  process.argv[2] ?? "data/fields/on_oneSoil_field_boundaries_2023.gpkg",
-);
-const outputPath = path.resolve(process.argv[3] ?? "data/fields/fields.geojson");
-const centerLongitude = Number(process.env.ONTARIO_FIELDS_CENTER_LON ?? -76.29715);
-const centerLatitude = Number(process.env.ONTARIO_FIELDS_CENTER_LAT ?? 45.30783);
-const windowSizeKm = Number(process.env.ONTARIO_FIELDS_WINDOW_KM ?? 10);
+const sourcePath = path.resolve(process.argv[2] ?? "data/fields/on_oneSoil_field_boundaries_2023.gpkg");
+const outputDirectory = path.resolve(process.argv[3] ?? "data/fields/ontario-shards");
+const tileSize = Number(process.env.ONTARIO_FIELDS_TILE_DEGREES ?? 0.25);
 const sqliteCommand = process.env.SQLITE3_COMMAND ?? "sqlite3";
 
-if (
-  !Number.isFinite(centerLongitude) ||
-  !Number.isFinite(centerLatitude) ||
-  !Number.isFinite(windowSizeKm) ||
-  windowSizeKm <= 0
-) {
-  throw new Error("The Ontario field extraction location or window size is invalid.");
+if (!Number.isFinite(tileSize) || tileSize <= 0 || tileSize > 2) {
+  throw new Error("ONTARIO_FIELDS_TILE_DEGREES must be between 0 and 2 degrees.");
 }
 
 const earthRadius = 6_378_137;
+const toLonLat = (x, y) => [
+  (x / earthRadius) * (180 / Math.PI),
+  (2 * Math.atan(Math.exp(y / earthRadius)) - Math.PI / 2) * (180 / Math.PI),
+];
 
-function toWebMercator(longitude, latitude) {
-  const longitudeRadians = (longitude * Math.PI) / 180;
-  const latitudeRadians = (latitude * Math.PI) / 180;
-  return [
-    earthRadius * longitudeRadians,
-    earthRadius * Math.log(Math.tan(Math.PI / 4 + latitudeRadians / 2)),
-  ];
-}
-
-function toLongitudeLatitude(x, y) {
-  return [
-    (x / earthRadius) * (180 / Math.PI),
-    (2 * Math.atan(Math.exp(y / earthRadius)) - Math.PI / 2) * (180 / Math.PI),
-  ];
-}
-
-function getWindowBounds() {
-  const [centerX, centerY] = toWebMercator(centerLongitude, centerLatitude);
-  const projectedHalfSize =
-    ((windowSizeKm * 1_000) / 2) / Math.cos((centerLatitude * Math.PI) / 180);
-  return {
-    minX: centerX - projectedHalfSize,
-    maxX: centerX + projectedHalfSize,
-    minY: centerY - projectedHalfSize,
-    maxY: centerY + projectedHalfSize,
-  };
-}
-
-function getEnvelopeSize(indicator) {
+function envelopeSize(indicator) {
   if (indicator === 0) return 0;
-  if (indicator === 1) return 4 * 8;
-  if (indicator === 2 || indicator === 3) return 6 * 8;
-  if (indicator === 4) return 8 * 8;
+  if (indicator === 1) return 32;
+  if (indicator === 2 || indicator === 3) return 48;
+  if (indicator === 4) return 64;
   throw new Error(`Unsupported GeoPackage envelope indicator: ${indicator}`);
 }
 
-function readWkbGeometry(buffer, initialOffset) {
+function readWkb(buffer, initialOffset) {
   let offset = initialOffset;
   const littleEndian = buffer.readUInt8(offset) === 1;
   offset += 1;
-  const readUInt32 = () => {
-    const value = littleEndian
-      ? buffer.readUInt32LE(offset)
-      : buffer.readUInt32BE(offset);
+  const uint = () => {
+    const value = littleEndian ? buffer.readUInt32LE(offset) : buffer.readUInt32BE(offset);
     offset += 4;
     return value;
   };
-  const readDouble = () => {
-    const value = littleEndian
-      ? buffer.readDoubleLE(offset)
-      : buffer.readDoubleBE(offset);
+  const double = () => {
+    const value = littleEndian ? buffer.readDoubleLE(offset) : buffer.readDoubleBE(offset);
     offset += 8;
     return value;
   };
-
-  const rawType = readUInt32();
+  const rawType = uint();
   const geometryType = rawType % 1_000;
   const hasZ = rawType >= 1_000 && rawType < 2_000;
   const hasM = rawType >= 2_000 && rawType < 3_000;
-
-  const readPosition = () => {
-    const position = toLongitudeLatitude(readDouble(), readDouble());
-    if (hasZ) readDouble();
-    if (hasM) readDouble();
-    return position;
+  const position = () => {
+    const value = toLonLat(double(), double());
+    if (hasZ) double();
+    if (hasM) double();
+    return value;
   };
-
   if (geometryType === 3) {
-    const ringCount = readUInt32();
     const coordinates = [];
-    for (let ringIndex = 0; ringIndex < ringCount; ringIndex += 1) {
-      const pointCount = readUInt32();
-      const ring = [];
-      for (let pointIndex = 0; pointIndex < pointCount; pointIndex += 1) {
-        ring.push(readPosition());
-      }
-      coordinates.push(ring);
+    for (let ring = 0, rings = uint(); ring < rings; ring += 1) {
+      const points = [];
+      for (let point = 0, count = uint(); point < count; point += 1) points.push(position());
+      coordinates.push(points);
     }
     return { geometry: { type: "Polygon", coordinates }, offset };
   }
-
   if (geometryType === 6) {
-    const polygonCount = readUInt32();
     const coordinates = [];
-    for (let polygonIndex = 0; polygonIndex < polygonCount; polygonIndex += 1) {
-      const polygon = readWkbGeometry(buffer, offset);
-      if (polygon.geometry.type !== "Polygon") {
-        throw new Error("A MultiPolygon contained a non-Polygon geometry.");
-      }
+    for (let index = 0, count = uint(); index < count; index += 1) {
+      const polygon = readWkb(buffer, offset);
+      if (polygon.geometry.type !== "Polygon") throw new Error("Invalid MultiPolygon geometry.");
       coordinates.push(polygon.geometry.coordinates);
       offset = polygon.offset;
     }
     return { geometry: { type: "MultiPolygon", coordinates }, offset };
   }
-
   throw new Error(`Unsupported WKB geometry type: ${rawType}`);
 }
 
-function parseGeoPackageGeometry(hex) {
+function parseGeometry(hex) {
   const buffer = Buffer.from(hex, "hex");
-  if (buffer.toString("ascii", 0, 2) !== "GP") {
-    throw new Error("The source geometry is not a GeoPackage binary geometry.");
-  }
-  const flags = buffer.readUInt8(3);
-  const envelopeIndicator = (flags >> 1) & 0b111;
-  const wkbOffset = 8 + getEnvelopeSize(envelopeIndicator);
-  return readWkbGeometry(buffer, wkbOffset).geometry;
+  if (buffer.toString("ascii", 0, 2) !== "GP") throw new Error("Invalid GeoPackage geometry.");
+  return readWkb(buffer, 8 + envelopeSize((buffer.readUInt8(3) >> 1) & 7)).geometry;
 }
 
-const bounds = getWindowBounds();
-const sql = `
-  SELECT json_object(
-    'objectId', field.OBJECTID,
-    'areaHectares', field.area_ha,
-    'year', field.year,
-    'geometryHex', hex(field.Shape)
-  )
-  FROM on_oneSoil_field_boundaries_2023 AS field
-  JOIN rtree_on_oneSoil_field_boundaries_2023_Shape AS bounds
-    ON bounds.id = field.OBJECTID
-  WHERE bounds.maxx >= ${bounds.minX}
-    AND bounds.minx <= ${bounds.maxX}
-    AND bounds.maxy >= ${bounds.minY}
-    AND bounds.miny <= ${bounds.maxY}
-  ORDER BY field.OBJECTID;
-`;
+const tileIndex = (value) => Math.floor(value / tileSize);
+const tileBounds = (x, y) => [x * tileSize, y * tileSize, (x + 1) * tileSize, (y + 1) * tileSize];
 
-const result = spawnSync(sqliteCommand, [sourcePath, sql], {
-  encoding: "utf8",
-  maxBuffer: 256 * 1024 * 1024,
-});
+await mkdir(path.join(outputDirectory, "shards"), { recursive: true });
+const sql = `SELECT json_object('objectId', field.OBJECTID, 'areaHectares', field.area_ha, 'year', field.year, 'minX', bounds.minx, 'maxX', bounds.maxx, 'minY', bounds.miny, 'maxY', bounds.maxy, 'geometryHex', hex(field.Shape)) FROM on_oneSoil_field_boundaries_2023 AS field JOIN rtree_on_oneSoil_field_boundaries_2023_Shape AS bounds ON bounds.id = field.OBJECTID ORDER BY field.OBJECTID;`;
+const sqlite = spawn(sqliteCommand, [sourcePath, sql], { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+const sqliteClosed = once(sqlite, "close");
+let stderr = "";
+sqlite.stderr.setEncoding("utf8");
+sqlite.stderr.on("data", (chunk) => { stderr += chunk; });
 
-if (result.error) throw result.error;
-if (result.status !== 0) {
-  throw new Error(result.stderr.trim() || "The GeoPackage query failed.");
+const shards = new Map();
+let featureCount = 0;
+const provinceBounds = [Infinity, Infinity, -Infinity, -Infinity];
+
+function getShard(x, y) {
+  const key = `${x}_${y}`;
+  let shard = shards.get(key);
+  if (shard) return shard;
+  const file = `shards/${key}.geojson`;
+  const stream = createWriteStream(path.join(outputDirectory, file), { encoding: "utf8", flags: "w" });
+  stream.write('{"type":"FeatureCollection","features":[');
+  shard = { key, file, bounds: tileBounds(x, y), featureCount: 0, stream };
+  shards.set(key, shard);
+  return shard;
 }
 
-const rows = result.stdout
-  .split(/\r?\n/)
-  .filter(Boolean)
-  .map((line) => JSON.parse(line));
-
-if (rows.length === 0) {
-  throw new Error("No official Ontario field boundaries intersect the extraction window.");
-}
-
-const collection = {
-  type: "FeatureCollection",
-  metadata: {
-    source:
-      "Agriculture and Agri-Food Canada OneSoil field boundaries 2023 (Ontario)",
-    sourceFile: path.basename(sourcePath),
-    sourceCrs: "EPSG:3857",
-    outputCrs: "EPSG:4326",
-    center: [centerLongitude, centerLatitude],
-    windowSizeKm,
-    extractedAt: new Date().toISOString(),
-  },
-  features: rows.map((row) => ({
+const lines = createInterface({ input: sqlite.stdout, crlfDelay: Infinity });
+for await (const line of lines) {
+  if (!line) continue;
+  const row = JSON.parse(line);
+  const [west, south] = toLonLat(row.minX, row.minY);
+  const [east, north] = toLonLat(row.maxX, row.maxY);
+  provinceBounds[0] = Math.min(provinceBounds[0], west);
+  provinceBounds[1] = Math.min(provinceBounds[1], south);
+  provinceBounds[2] = Math.max(provinceBounds[2], east);
+  provinceBounds[3] = Math.max(provinceBounds[3], north);
+  const feature = JSON.stringify({
     type: "Feature",
     id: `aafc-on-2023-${row.objectId}`,
     properties: {
@@ -191,12 +128,46 @@ const collection = {
       sourceObjectId: row.objectId,
       year: row.year,
     },
-    geometry: parseGeoPackageGeometry(row.geometryHex),
-  })),
-};
+    geometry: parseGeometry(row.geometryHex),
+  });
+  const waits = [];
+  for (let x = tileIndex(west); x <= tileIndex(east); x += 1) {
+    for (let y = tileIndex(south); y <= tileIndex(north); y += 1) {
+      const shard = getShard(x, y);
+      const chunk = `${shard.featureCount === 0 ? "" : ","}${feature}`;
+      shard.featureCount += 1;
+      if (!shard.stream.write(chunk)) waits.push(once(shard.stream, "drain"));
+    }
+  }
+  if (waits.length > 0) await Promise.all(waits);
+  featureCount += 1;
+  if (featureCount % 25_000 === 0) console.log(`Prepared ${featureCount.toLocaleString()} fields...`);
+}
 
-await mkdir(path.dirname(outputPath), { recursive: true });
-await writeFile(outputPath, `${JSON.stringify(collection)}\n`, "utf8");
-console.log(
-  `Extracted ${collection.features.length} Ontario field boundaries to ${outputPath}.`,
-);
+const [exitCode] = await sqliteClosed;
+if (exitCode !== 0) throw new Error(stderr.trim() || `The GeoPackage query failed with code ${exitCode}.`);
+if (featureCount === 0) throw new Error("The Ontario GeoPackage contains no fields.");
+await Promise.all([...shards.values()].map(async (shard) => {
+  shard.stream.end("]}\n");
+  await once(shard.stream, "finish");
+}));
+
+const manifest = {
+  version: 1,
+  source: "Agriculture and Agri-Food Canada OneSoil field boundaries 2023 (Ontario)",
+  sourceFile: path.basename(sourcePath),
+  sourceCrs: "EPSG:3857",
+  outputCrs: "EPSG:4326",
+  tileSizeDegrees: tileSize,
+  featureCount,
+  bounds: provinceBounds,
+  generatedAt: new Date().toISOString(),
+  shards: [...shards.values()].map(({ key, file, bounds, featureCount: count }) => ({
+    key,
+    file,
+    bounds,
+    featureCount: count,
+  })).sort((first, second) => first.key.localeCompare(second.key)),
+};
+await writeFile(path.join(outputDirectory, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
+console.log(`Prepared ${featureCount.toLocaleString()} Ontario fields in ${shards.size.toLocaleString()} viewport shards at ${outputDirectory}.`);

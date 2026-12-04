@@ -9,6 +9,7 @@
     "lint": "eslint .",
     "import:landsat-sample": "node scripts/import-landsat-sample.mjs",
     "prepare:soil-regions": "node scripts/prepare-ontario-soil-regions.mjs",
+    "prepare:fields": "node scripts/extract-ontario-fields.mjs",
     "publish:fields": "node scripts/publish-fields-to-gcs.mjs"
   },
   "dependencies": {

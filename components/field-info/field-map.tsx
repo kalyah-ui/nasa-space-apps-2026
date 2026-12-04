@@ -179,16 +179,6 @@ function getFieldBounds(field: StoredFieldFeature) {
   extend(field.geometry.coordinates);
   return bounds;
 }
-function getCollectionBounds(collection: StoredFieldCollection) {
-  const bounds = new mapboxgl.LngLatBounds();
-  collection.features.forEach((field) => {
-    const fieldBounds = getFieldBounds(field);
-    bounds.extend(fieldBounds.getSouthWest());
-    bounds.extend(fieldBounds.getNorthEast());
-  });
-  return bounds;
-}
-
 function removeElevationOverlay(map: mapboxgl.Map) {
   if (map.getLayer(elevationLayerId)) map.removeLayer(elevationLayerId);
   if (map.getSource(elevationSourceId)) map.removeSource(elevationSourceId);
@@ -224,8 +214,11 @@ function isFieldGeometry(value: unknown): value is FieldGeometry {
   );
 }
 
-async function loadFields(signal?: AbortSignal): Promise<StoredFieldCollection> {
-  return fieldDataProvider.listFields(signal);
+async function loadFields(
+  bounds?: [number, number, number, number],
+  signal?: AbortSignal,
+): Promise<StoredFieldCollection & { bounds?: [number, number, number, number] }> {
+  return fieldDataProvider.listFields(bounds, signal);
 }
 
 function toFieldSpec(field: StoredFieldFeature): FieldSpec {
@@ -264,6 +257,7 @@ export function FieldMap({ selectedLayerId, onSelectField }: FieldMapProps) {
   const elevationAbortControllerRef = useRef<AbortController | null>(null);
   const landsatAbortControllerRef = useRef<AbortController | null>(null);
   const soilAbortControllerRef = useRef<AbortController | null>(null);
+  const fieldsAbortControllerRef = useRef<AbortController | null>(null);
 
   const [addressQuery, setAddressQuery] = useState("");
   const [addressSearchError, setAddressSearchError] = useState<string | null>(null);
@@ -353,8 +347,15 @@ export function FieldMap({ selectedLayerId, onSelectField }: FieldMapProps) {
     }
   }
 
+  function currentFieldBounds(): [number, number, number, number] | undefined {
+    const bounds = mapRef.current?.getBounds();
+    return bounds
+      ? [bounds.getWest(), bounds.getSouth(), bounds.getEast(), bounds.getNorth()]
+      : undefined;
+  }
+
   async function refreshFields(preferredId?: string) {
-    const collection = await loadFields();
+    const collection = await loadFields(currentFieldBounds());
     updateFieldSource(collection);
     if (preferredId) {
       const preferred = collection.features.find((field) => field.id === preferredId);
@@ -380,23 +381,23 @@ export function FieldMap({ selectedLayerId, onSelectField }: FieldMapProps) {
       }
 
       try {
-        const collection = await loadFields(abortController.signal);
+        const catalog = await loadFields(undefined, abortController.signal);
         if (!active || !mapContainerRef.current) return;
+        const collection: StoredFieldCollection = { type: "FeatureCollection", features: [] };
         fieldsRef.current = collection;
         setFields(collection);
-        const bounds = getCollectionBounds(collection);
-        const hasFields = collection.features.length > 0 && !bounds.isEmpty();
+        const catalogBounds = catalog.bounds;
 
         map = new mapboxgl.Map({
           accessToken,
           container: mapContainerRef.current,
           style: "mapbox://styles/mapbox/satellite-streets-v12",
-          ...(hasFields
+          ...(catalogBounds
             ? {
-                bounds,
+                bounds: catalogBounds,
                 fitBoundsOptions: {
                   duration: 0,
-                  maxZoom: 15,
+                  maxZoom: 7,
                   padding: mapContainerRef.current.clientWidth <= 700 ? 28 : 64,
                 },
               }
@@ -552,8 +553,36 @@ export function FieldMap({ selectedLayerId, onSelectField }: FieldMapProps) {
           setFieldToolMessage(null);
         });
         map.on("moveend", () => {
-          if (active) setSoilViewportRevision((value) => value + 1);
+          if (!active) return;
+          setSoilViewportRevision((value) => value + 1);
+          fieldsAbortControllerRef.current?.abort();
+          const controller = new AbortController();
+          fieldsAbortControllerRef.current = controller;
+          const viewport = map?.getBounds();
+          if (!viewport || (map?.getZoom() ?? 0) < 10) {
+            updateFieldSource(selectedFieldRef.current
+              ? { type: "FeatureCollection", features: [selectedFieldRef.current] }
+              : { type: "FeatureCollection", features: [] });
+            return;
+          }
+          void loadFields(
+            [viewport.getWest(), viewport.getSouth(), viewport.getEast(), viewport.getNorth()],
+            controller.signal,
+          ).then((next) => {
+            if (!active || controller.signal.aborted) return;
+            const selected = selectedFieldRef.current;
+            if (selected && !next.features.some((field) => field.id === selected.id)) {
+              next.features.push(selected);
+            }
+            updateFieldSource(next);
+          }).catch((error) => {
+            if (!(error instanceof DOMException && error.name === "AbortError")) {
+              setFieldToolError(error instanceof Error ? error.message : "Field outlines could not be loaded.");
+            }
+          });
         });
+
+        map.once("idle", () => map?.fire("moveend"));
 
         resizeObserver = new ResizeObserver(() => map?.resize());
         resizeObserver.observe(mapContainerRef.current);
@@ -577,6 +606,7 @@ export function FieldMap({ selectedLayerId, onSelectField }: FieldMapProps) {
       elevationAbortControllerRef.current?.abort();
       landsatAbortControllerRef.current?.abort();
       soilAbortControllerRef.current?.abort();
+      fieldsAbortControllerRef.current?.abort();
       resizeObserver?.disconnect();
       drawRef.current = null;
       if (mapRef.current === map) mapRef.current = null;

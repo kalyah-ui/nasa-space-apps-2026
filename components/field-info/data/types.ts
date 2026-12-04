@@ -91,6 +91,7 @@ export type FieldCollectionFeature = {
 export type FieldCollection = {
   type: "FeatureCollection";
   features: FieldCollectionFeature[];
+  bounds?: [number, number, number, number];
 };
 
 export type MapOverlayData = {
@@ -114,12 +115,12 @@ export type SoilCropId =
   | "forage";
 
 export type SoilRegionCollection = import("@/lib/soil/types").SoilRegionCollection;
-export type SoilTestCollection = import("@/lib/soil/upload-types").SoilTestCollection;
-export type SoilCsvMapping = import("@/lib/soil/upload-types").SoilCsvMapping;
-export type SoilSamplingScope = import("@/lib/soil/upload-types").SoilSamplingScope;
 
 export interface DataProvider {
-  listFields(signal?: AbortSignal): Promise<FieldCollection>;
+  listFields(
+    bounds?: [number, number, number, number],
+    signal?: AbortSignal,
+  ): Promise<FieldCollection>;
   getField(fieldId: string): Promise<FieldSpec | null>;
   listLayers(fieldId?: string): Promise<LayerSpec[]>;
   getMapOverlay(
@@ -133,8 +134,6 @@ export interface DataProvider {
     field?: FieldCollectionFeature | null,
     signal?: AbortSignal,
   ): Promise<SoilRegionCollection>;
-  getSoilTests(fieldId: string, crop: SoilCropId, signal?: AbortSignal): Promise<SoilTestCollection>;
-  uploadSoilTest(fieldId: string, form: FormData, signal?: AbortSignal): Promise<SoilTestCollection["uploads"][number]>;
   listLayerDates(fieldId: string, layerId: LayerId): Promise<string[]>;
   getLayerData(fieldId: string, layerId: LayerId, date?: string): Promise<LayerData>;
   inspectPoint(

@@ -105,31 +105,28 @@ Server-side overrides are `LANDSAT_GCS_BUCKET` and `LANDSAT_GCS_PREFIX`.
 
 #### Field boundaries
 
-Field boundaries are persisted by the Next.js server in the private GCS object
-`processed/fields/ontario-fields.geojson`. The browser requests them through
-`/api/fields`; it never reads GCS directly. Drawing, renaming, vertex editing,
-deleting, and `.geojson`, `.json`, or `.kml` uploads update the same private
-object.
+The complete Ontario boundary catalog is stored privately under
+`processed/fields/ontario-v1/`. The browser requests only shards intersecting
+the current map view through `/api/fields?bbox=...`; it never reads GCS
+directly. User-drawn and imported fields are stored separately in
+`processed/fields/custom-fields.geojson`.
 
 The current local field collection is extracted from Agriculture and Agri-Food
 Canada's 2023 Ontario OneSoil GeoPackage. The complete Ontario source contains
 678,096 polygons and is too large to send to the browser as one GeoJSON file,
-so the checked-in extractor creates a bounded collection around the demo map.
+so the extractor creates geographic viewport shards for the full province.
 After downloading `on_oneSoil_field_boundaries_2023.gpkg` into `data/fields/`,
 regenerate and publish the collection with:
 
 ```bash
-node scripts/extract-ontario-fields.mjs
+npm run prepare:fields
 npm run publish:fields
 ```
 
-The extraction defaults to a 10 km window centred near Arnprior. Override it
-with `ONTARIO_FIELDS_CENTER_LON`, `ONTARIO_FIELDS_CENTER_LAT`, and
-`ONTARIO_FIELDS_WINDOW_KM`. The source GeoPackage and generated runtime GeoJSON
-are ignored by Git because of their size and local mutability. The publish step
-validates the generated collection and uploads it privately using Application
-Default Credentials. A missing GCS field object is reported as an error; the
-deployed app does not silently replace it with demo Plot A/Plot B boundaries.
+The generated `data/fields/ontario-shards/` directory is ignored by Git. The
+publish step verifies the 678,096-field count and uploads the manifest and
+shards privately using Application Default Credentials. No new secret or
+public bucket access is required.
 
 To test locally:
 
@@ -221,8 +218,8 @@ The runtime identity needs:
 
 - read access to the SRTM and Landsat raw prefixes;
 - read access to `processed/cansis-slc-v3-2/ontario-regions.geojson`;
-- read/write access to `processed/fields/ontario-fields.geojson` if public users
-  may add, edit, or delete shared fields;
+- read access to `processed/fields/ontario-v1/` and read/write access to
+  `processed/fields/custom-fields.geojson` if users may create shared fields;
 - write access to `uploads/soil-csv/` if CSV upload is enabled.
 
 Before deployment, run `npm run publish:fields` once from an authenticated

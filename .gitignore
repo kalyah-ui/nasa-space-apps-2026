@@ -20,6 +20,7 @@ data/usda/**
 data/processed/**
 data/fields/*.geojson
 data/fields/*.gpkg
+data/fields/ontario-shards/
 !data/nasa/.gitkeep
 !data/usda/.gitkeep
 !data/processed/.gitkeep
