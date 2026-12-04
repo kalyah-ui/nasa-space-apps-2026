@@ -21,11 +21,8 @@ import type {
   StoredFieldCollection,
   StoredFieldFeature,
 } from "@/lib/fields/types";
-import {
-  loadSavedFields,
-  saveFieldForRotation,
-  SELECTED_FIELD_STORAGE_KEY,
-} from "@/lib/fields/field-catalog";
+import { loadDemoFieldCatalog, loadSavedFields, saveFieldForRotation, SELECTED_FIELD_STORAGE_KEY } from "@/lib/fields/field-catalog";
+import { getAreaHectares, parseFieldGeometry } from "@/lib/fields/validation";
 import { fieldDataProvider } from "./data/provider-config";
 import type { FieldSpec, LayerId, MapOverlayData } from "./data/types";
 import type { SoilCropId, SoilRegionCollection } from "./data/types";
@@ -179,6 +176,16 @@ function getFieldBounds(field: StoredFieldFeature) {
   extend(field.geometry.coordinates);
   return bounds;
 }
+function getCollectionBounds(collection: StoredFieldCollection) {
+  const bounds = new mapboxgl.LngLatBounds();
+  collection.features.forEach((field) => {
+    const fieldBounds = getFieldBounds(field);
+    bounds.extend(fieldBounds.getSouthWest());
+    bounds.extend(fieldBounds.getNorthEast());
+  });
+  return bounds;
+}
+
 function removeElevationOverlay(map: mapboxgl.Map) {
   if (map.getLayer(elevationLayerId)) map.removeLayer(elevationLayerId);
   if (map.getSource(elevationSourceId)) map.removeSource(elevationSourceId);
@@ -218,17 +225,25 @@ async function loadFields(
   bounds?: [number, number, number, number],
   signal?: AbortSignal,
 ): Promise<StoredFieldCollection & { bounds?: [number, number, number, number] }> {
-  return fieldDataProvider.listFields(bounds, signal);
+  const collection = await fieldDataProvider.listFields(bounds, signal);
+  const savedNames = new Map(loadSavedFields().map((field) => [field.id, field.name]));
+  return {
+    ...collection,
+    features: collection.features.map((field) => {
+      const name = savedNames.get(field.id);
+      return name ? { ...field, properties: { ...field.properties, name } } : field;
+    }),
+  };
 }
 
-function toFieldSpec(field: StoredFieldFeature): FieldSpec {
+function toFieldSpec(field: StoredFieldFeature, isDemo = false): FieldSpec {
   return {
     id: field.id,
     name: field.properties.name,
     area: field.properties.areaHectares,
     areaUnit: "ha",
     boundary: field.geometry,
-    provenance: { kind: "live", label: "AAFC field boundary" },
+    provenance: isDemo ? { kind: "demo", label: "Demo field boundary" } : { kind: "live", label: "AAFC field boundary" },
     healthScore: {
       value: 0,
       label: "Not calculated",
@@ -248,6 +263,7 @@ export function FieldMap({ selectedLayerId, onSelectField }: FieldMapProps) {
     type: "FeatureCollection",
     features: [],
   });
+  const demoFieldsRef = useRef(false);
   const selectedFieldRef = useRef<StoredFieldFeature | null>(null);
   const selectedFeatureIdRef = useRef<string | null>(null);
   const fieldOutlinesVisibleRef = useRef(true);
@@ -291,6 +307,7 @@ export function FieldMap({ selectedLayerId, onSelectField }: FieldMapProps) {
   });
   const [soilViewportRevision, setSoilViewportRevision] = useState(0);
   const [mapError, setMapError] = useState<string | null>(null);
+  const [fieldLoadError, setFieldLoadError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [isMapReady, setIsMapReady] = useState(false);
 
@@ -312,6 +329,8 @@ export function FieldMap({ selectedLayerId, onSelectField }: FieldMapProps) {
     selectedFeatureIdRef.current = null;
     selectedFieldRef.current = null;
     setSelectedField(null);
+    window.sessionStorage.removeItem(SELECTED_FIELD_STORAGE_KEY);
+    window.localStorage.removeItem(SELECTED_FIELD_STORAGE_KEY);
     onSelectField(null);
   }
 
@@ -328,8 +347,8 @@ export function FieldMap({ selectedLayerId, onSelectField }: FieldMapProps) {
     selectedFieldRef.current = field;
     setSelectedField(field);
     setSoilUploadStatus({ kind: "idle" });
-    window.sessionStorage.setItem(SELECTED_FIELD_STORAGE_KEY, field.id);
-    onSelectField(toFieldSpec(field));
+    window.localStorage.setItem(SELECTED_FIELD_STORAGE_KEY, field.id);
+    onSelectField(toFieldSpec(field, demoFieldsRef.current));
     map.setFeatureState(
       { source: fieldSourceId, id: field.id },
       { selected: true },
@@ -365,7 +384,7 @@ export function FieldMap({ selectedLayerId, onSelectField }: FieldMapProps) {
   }
 
   useEffect(() => {
-    const accessToken = process.env.NEXT_PUBLIC_MAPBOX_ACCESS_TOKEN;
+    const accessToken = process.env.NEXT_PUBLIC_MAPBOX_ACCESS_TOKEN || process.env.NEXT_PUBLIC_MAPBOX_TOKEN;
     const abortController = new AbortController();
     let active = true;
     let map: mapboxgl.Map | null = null;
@@ -374,19 +393,39 @@ export function FieldMap({ selectedLayerId, onSelectField }: FieldMapProps) {
     async function initializeMap() {
       if (!accessToken) {
         setMapError(
-          "Mapbox is not configured. Add NEXT_PUBLIC_MAPBOX_ACCESS_TOKEN to .env.local and restart the app.",
+          "Mapbox is not configured. Set NEXT_PUBLIC_MAPBOX_ACCESS_TOKEN and restart the app.",
         );
         setIsLoading(false);
         return;
       }
 
       try {
-        const catalog = await loadFields(undefined, abortController.signal);
+        let collection: StoredFieldCollection;
+        let catalogBounds: [number, number, number, number] | undefined;
+        try {
+          const catalog = await loadFields(undefined, abortController.signal);
+          collection = { type: "FeatureCollection", features: [] };
+          catalogBounds = catalog.bounds;
+          demoFieldsRef.current = false;
+          if (active) setFieldLoadError(null);
+        } catch {
+          if (abortController.signal.aborted) return;
+          const demoFields = await loadDemoFieldCatalog(abortController.signal);
+          collection = {
+            type: "FeatureCollection",
+            features: demoFields.map((field) => {
+              const geometry = parseFieldGeometry(field.geometry);
+              return { type: "Feature", id: field.id, properties: { name: field.name, areaHectares: getAreaHectares(geometry) }, geometry };
+            }),
+          };
+          demoFieldsRef.current = true;
+          if (active) setFieldLoadError("Saved fields are unavailable. Showing read-only demo boundaries.");
+        }
         if (!active || !mapContainerRef.current) return;
-        const collection: StoredFieldCollection = { type: "FeatureCollection", features: [] };
         fieldsRef.current = collection;
         setFields(collection);
-        const catalogBounds = catalog.bounds;
+        const bounds = getCollectionBounds(collection);
+        const hasFields = collection.features.length > 0 && !bounds.isEmpty();
 
         map = new mapboxgl.Map({
           accessToken,
@@ -398,6 +437,15 @@ export function FieldMap({ selectedLayerId, onSelectField }: FieldMapProps) {
                 fitBoundsOptions: {
                   duration: 0,
                   maxZoom: 7,
+                  padding: mapContainerRef.current.clientWidth <= 700 ? 28 : 64,
+                },
+              }
+            : hasFields
+            ? {
+                bounds,
+                fitBoundsOptions: {
+                  duration: 0,
+                  maxZoom: 15,
                   padding: mapContainerRef.current.clientWidth <= 700 ? 28 : 64,
                 },
               }
@@ -434,7 +482,7 @@ export function FieldMap({ selectedLayerId, onSelectField }: FieldMapProps) {
             if (renderedSoil?.properties) {
               const properties = renderedSoil.properties as Record<string, unknown>;
               try {
-                setSelectedSoilRegion({
+                const region = {
                   ...properties,
                   limitingFactors:
                     typeof properties.limitingFactors === "string"
@@ -448,7 +496,10 @@ export function FieldMap({ selectedLayerId, onSelectField }: FieldMapProps) {
                     typeof properties.bbox === "string"
                       ? JSON.parse(properties.bbox)
                       : properties.bbox,
-                } as SoilRegionProperties);
+                } as SoilRegionProperties;
+                setSelectedSoilRegion((current) =>
+                  current?.polyId === region.polyId ? null : region,
+                );
               } catch {
                 setSelectedSoilRegion(null);
               }
@@ -468,10 +519,14 @@ export function FieldMap({ selectedLayerId, onSelectField }: FieldMapProps) {
               (typeof name === "string" && candidate.properties.name === name),
           );
           if (field) {
+            if (selectedFeatureIdRef.current === field.id) {
+              clearSelection();
+              setSelectedSoilRegion(null);
+              setFieldToSave(null);
+              setFieldSaveName("");
+              return;
+            }
             selectField(field);
-            const existing = loadSavedFields().find((saved) => saved.id === field.id);
-            setFieldToSave(field);
-            setFieldSaveName(existing?.name ?? field.properties.name);
           }
         });
 
@@ -555,6 +610,7 @@ export function FieldMap({ selectedLayerId, onSelectField }: FieldMapProps) {
         map.on("moveend", () => {
           if (!active) return;
           setSoilViewportRevision((value) => value + 1);
+          if (demoFieldsRef.current) return;
           fieldsAbortControllerRef.current?.abort();
           const controller = new AbortController();
           fieldsAbortControllerRef.current = controller;
@@ -575,13 +631,13 @@ export function FieldMap({ selectedLayerId, onSelectField }: FieldMapProps) {
               next.features.push(selected);
             }
             updateFieldSource(next);
+            setFieldLoadError(null);
           }).catch((error) => {
             if (!(error instanceof DOMException && error.name === "AbortError")) {
-              setFieldToolError(error instanceof Error ? error.message : "Field outlines could not be loaded.");
+              setFieldLoadError(error instanceof Error ? error.message : "Field outlines could not be loaded.");
             }
           });
         });
-
         map.once("idle", () => map?.fire("moveend"));
 
         resizeObserver = new ResizeObserver(() => map?.resize());
@@ -612,8 +668,6 @@ export function FieldMap({ selectedLayerId, onSelectField }: FieldMapProps) {
       if (mapRef.current === map) mapRef.current = null;
       map?.remove();
     };
-  // Mapbox listeners are intentionally registered once; current field data is read from refs.
-  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
@@ -1065,10 +1119,21 @@ export function FieldMap({ selectedLayerId, onSelectField }: FieldMapProps) {
       name,
       geometry: fieldToSave.geometry,
     });
+    const renamedField = {
+      ...fieldToSave,
+      properties: { ...fieldToSave.properties, name },
+    };
+    updateFieldSource({
+      ...fieldsRef.current,
+      features: fieldsRef.current.features.map((field) =>
+        field.id === renamedField.id ? renamedField : field,
+      ),
+    });
+    selectField(renamedField, false);
     setFieldToSave(null);
     setFieldSaveName("");
     setFieldToolError(null);
-    setFieldToolMessage(`${name} was saved for Crop Rotation.`);
+    setFieldToolMessage(`${name} was saved for Field Info and Crop Rotation.`);
   }
 
   function cancelFieldSave() {
@@ -1266,7 +1331,7 @@ export function FieldMap({ selectedLayerId, onSelectField }: FieldMapProps) {
 
   async function handleAddressSearch(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const token = process.env.NEXT_PUBLIC_MAPBOX_ACCESS_TOKEN;
+    const token = process.env.NEXT_PUBLIC_MAPBOX_ACCESS_TOKEN || process.env.NEXT_PUBLIC_MAPBOX_TOKEN;
     const map = mapRef.current;
     const query = addressQuery.trim();
     if (!query || !map || !token) return;
@@ -1344,7 +1409,7 @@ export function FieldMap({ selectedLayerId, onSelectField }: FieldMapProps) {
       />
 
       {!mapError && !isLoading ? (
-        <>
+        <div className="field-map-top-controls">
           <form
             aria-label="Search map by address"
             className="field-map-address-search"
@@ -1443,14 +1508,14 @@ export function FieldMap({ selectedLayerId, onSelectField }: FieldMapProps) {
               </span>
             </button>
             <button
-              disabled={isSavingField || Boolean(draftField) || isEditingBoundary}
+              disabled={Boolean(fieldLoadError) || isSavingField || Boolean(draftField) || isEditingBoundary}
               onClick={beginAddField}
               type="button"
             >
               Add field
             </button>
             <button
-              disabled={isSavingField}
+              disabled={Boolean(fieldLoadError) || isSavingField}
               onClick={() => importInputRef.current?.click()}
               type="button"
             >
@@ -1459,6 +1524,7 @@ export function FieldMap({ selectedLayerId, onSelectField }: FieldMapProps) {
             <input
               accept=".geojson,.json,.kml,application/geo+json,application/json,application/vnd.google-earth.kml+xml"
               className="field-workspace-visually-hidden"
+              disabled={Boolean(fieldLoadError) || isSavingField}
               id="field-boundary-upload"
               name="field-boundary-upload"
               onChange={handleImport}
@@ -1483,8 +1549,11 @@ export function FieldMap({ selectedLayerId, onSelectField }: FieldMapProps) {
               ref={soilInputRef}
               type="file"
             />
+            {fieldLoadError ? (
+              <p className="field-map-field-warning" role="alert">{fieldLoadError}</p>
+            ) : null}
           </div>
-        </>
+        </div>
       ) : null}
 
       {isLoading ? (
@@ -1499,6 +1568,83 @@ export function FieldMap({ selectedLayerId, onSelectField }: FieldMapProps) {
         </div>
       ) : null}
 
+
+      {fieldToSave ? (
+        <div className="field-map-save-dialog-backdrop">
+          <form
+            aria-labelledby="field-save-dialog-title"
+            aria-modal="true"
+            className="field-map-save-dialog"
+            onSubmit={saveSelectedFieldForRotation}
+            role="dialog"
+          >
+            <strong id="field-save-dialog-title">Save field as</strong>
+            <label htmlFor="field-save-name">Enter the name of the field</label>
+            <input
+              autoFocus
+              id="field-save-name"
+              maxLength={100}
+              onChange={(event) => setFieldSaveName(event.target.value)}
+              placeholder="Field name"
+              required
+              value={fieldSaveName}
+            />
+            <small>
+              This name will appear in Field Info and Crop Rotation for this browser session.
+            </small>
+            <div>
+              <button type="submit">Save field</button>
+              <button onClick={cancelFieldSave} type="button">Cancel</button>
+            </div>
+          </form>
+        </div>
+      ) : null}
+
+      {draftField ? (
+        <form className="field-map-draft-panel" onSubmit={saveDraftField}>
+          <strong>Name this field</strong>
+          <input
+            autoFocus
+            maxLength={100}
+            onChange={(event) => setDraftName(event.target.value)}
+            placeholder="Field name"
+            required
+            value={draftName}
+          />
+          <div>
+            <button disabled={isSavingField} type="submit">
+              {isSavingField ? "Saving…" : "Save field"}
+            </button>
+            <button disabled={isSavingField} onClick={cancelDraft} type="button">
+              Cancel
+            </button>
+          </div>
+        </form>
+      ) : null}
+
+      {fieldToolError || fieldToolMessage ? (
+        <div
+          aria-live="polite"
+          className={`field-map-tool-feedback${fieldToolError ? " is-error" : ""}`}
+          role={fieldToolError ? "alert" : "status"}
+        >
+          {fieldToolError ?? fieldToolMessage}
+        </div>
+      ) : null}
+
+      {soilUploadStatus.kind === "success" || soilUploadStatus.kind === "error" ? (
+        <div
+          aria-live="polite"
+          className={`field-map-soil-upload-feedback${
+            soilUploadStatus.kind === "error" ? " is-error" : ""
+          }`}
+          role={soilUploadStatus.kind === "error" ? "alert" : "status"}
+        >
+          {soilUploadStatus.message}
+        </div>
+      ) : null}
+
+      <div className="field-map-bottom-controls">
       {!mapError && !isLoading ? (
         <div aria-live="polite" className="field-map-selection">
           <span>Selected field</span>
@@ -1508,7 +1654,9 @@ export function FieldMap({ selectedLayerId, onSelectField }: FieldMapProps) {
               ? `${selectedField.properties.areaHectares.toFixed(2)} ha · Field ID ${selectedField.id}`
               : fields.features.length > 0
                 ? "Click inside a field boundary to inspect it."
-                : "Add or upload a field boundary to begin."}
+                : fieldLoadError
+                  ? "Stored field boundaries are unavailable. You can still search an address or upload a boundary."
+                  : "Add or upload a field boundary to begin."}
           </small>
           {selectedField ? (
             <div className="field-map-selection-actions">
@@ -1553,87 +1701,6 @@ export function FieldMap({ selectedLayerId, onSelectField }: FieldMapProps) {
               >
                 Delete
               </button>
-            </div>
-          ) : null}
-        </div>
-      ) : null}
-
-      {fieldToSave ? (
-        <div className="field-map-save-dialog-backdrop">
-          <form
-            aria-labelledby="field-save-dialog-title"
-            aria-modal="true"
-            className="field-map-save-dialog"
-            onSubmit={saveSelectedFieldForRotation}
-            role="dialog"
-          >
-            <strong id="field-save-dialog-title">Save field as</strong>
-            <label htmlFor="field-save-name">Enter the name of the field</label>
-            <input
-              autoFocus
-              id="field-save-name"
-              maxLength={100}
-              onChange={(event) => setFieldSaveName(event.target.value)}
-              placeholder="Field name"
-              required
-              value={fieldSaveName}
-            />
-            <small>
-              This field will be available in Crop Rotation for this browser session.
-            </small>
-            <div>
-              <button type="submit">Save field</button>
-              <button onClick={cancelFieldSave} type="button">Cancel</button>
-            </div>
-          </form>
-        </div>
-      ) : null}
-
-      {draftField ? (
-        <form className="field-map-draft-panel" onSubmit={saveDraftField}>
-          <strong>Name this field</strong>
-          <input
-            autoFocus
-            maxLength={100}
-            onChange={(event) => setDraftName(event.target.value)}
-            placeholder="Field name"
-            required
-            value={draftName}
-          />
-          <div>
-            <button disabled={isSavingField} type="submit">
-              {isSavingField ? "Saving…" : "Save field"}
-            </button>
-            <button disabled={isSavingField} onClick={cancelDraft} type="button">
-              Cancel
-            </button>
-          </div>
-        </form>
-      ) : null}
-
-      {fieldToolError ||
-      fieldToolMessage ||
-      soilUploadStatus.kind === "success" ||
-      soilUploadStatus.kind === "error" ? (
-        <div className="field-map-feedback-stack">
-          {fieldToolError || fieldToolMessage ? (
-            <div
-              aria-live="polite"
-              className={`field-map-tool-feedback${fieldToolError ? " is-error" : ""}`}
-              role={fieldToolError ? "alert" : "status"}
-            >
-              {fieldToolError ?? fieldToolMessage}
-            </div>
-          ) : null}
-          {soilUploadStatus.kind === "success" || soilUploadStatus.kind === "error" ? (
-            <div
-              aria-live="polite"
-              className={`field-map-soil-upload-feedback${
-                soilUploadStatus.kind === "error" ? " is-error" : ""
-              }`}
-              role={soilUploadStatus.kind === "error" ? "alert" : "status"}
-            >
-              {soilUploadStatus.message}
             </div>
           ) : null}
         </div>
@@ -1790,7 +1857,9 @@ export function FieldMap({ selectedLayerId, onSelectField }: FieldMapProps) {
                     .map((feature) => (
                       <button
                         key={feature.id}
-                        onClick={() => setSelectedSoilRegion(feature.properties)}
+                        onClick={() => setSelectedSoilRegion((current) =>
+                          current?.polyId === feature.properties.polyId ? null : feature.properties,
+                        )}
                         type="button"
                       >
                         {feature.properties.polyId}: {feature.properties.overlapPercent}% ·{" "}
@@ -1847,6 +1916,7 @@ export function FieldMap({ selectedLayerId, onSelectField }: FieldMapProps) {
           ) : null}
         </div>
       ) : null}
+      </div>
     </section>
   );
 }

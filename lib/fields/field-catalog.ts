@@ -135,6 +135,17 @@ export function saveFieldForRotation(field: FieldOption): FieldOption[] {
 }
 
 export async function loadFieldCatalog(signal?: AbortSignal): Promise<FieldOption[]> {
+  const fields = await loadBaseFieldCatalog(signal);
+  const saved = loadSavedFields();
+  const savedById = new Map(saved.map((field) => [field.id, field]));
+  const ids = new Set(fields.map((field) => field.id));
+  return [
+    ...fields.map((field) => savedById.get(field.id) ?? field),
+    ...saved.filter((field) => !ids.has(field.id)),
+  ];
+}
+
+async function loadBaseFieldCatalog(signal?: AbortSignal): Promise<FieldOption[]> {
   const apiResponse = await fetch("/api/fields", { cache: "no-store", signal });
   if (apiResponse.ok) {
     const collection = (await apiResponse.json()) as ApiFieldCollection;
@@ -163,6 +174,10 @@ export async function loadFieldCatalog(signal?: AbortSignal): Promise<FieldOptio
     }
   }
 
+  return loadDemoFieldCatalog(signal);
+}
+
+export async function loadDemoFieldCatalog(signal?: AbortSignal): Promise<FieldOption[]> {
   const collections = await Promise.all(
     FIELD_BOUNDARY_URLS.map(async (url) => {
       const response = await fetch(url, { signal });
